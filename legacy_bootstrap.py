@@ -119,10 +119,16 @@ def attach_legacy(executable):
         raise ValueError("Gateway ensure returned an invalid endpoint")
     if receipt.get("state") != "ready" or endpoint.get("runtime_protocol") != 1:
         raise ValueError("Gateway is not ready or uses an unsupported runtime protocol")
-    origin = urlsplit(endpoint["api_origin"])
+    api_origin = endpoint.get("api_origin")
+    if not isinstance(api_origin, str):
+        raise ValueError("Gateway ensure returned an invalid endpoint")
+    origin = urlsplit(api_origin)
     if origin.scheme != "http" or origin.hostname not in {"127.0.0.1", "::1", "localhost"}:
         raise ValueError("Legacy bootstrap requires a loopback gateway")
-    home = Path(endpoint.get("control_home") or endpoint["profile_id"])
+    home_source = endpoint.get("control_home") or endpoint["profile_id"]
+    if not isinstance(home_source, str):
+        raise ValueError("Gateway ensure returned an invalid endpoint")
+    home = Path(home_source)
     ticket = session_ticket(home, endpoint)
     protocol = "hermes-gateway-v1"
     return {"url": "ws://" + origin.netloc + "/api/ws", "protocol": protocol,

@@ -256,8 +256,7 @@ def launch(args):
     except KeyboardInterrupt:
         raise SystemExit(130) from None
     except ImportError as exc:
-        missing = exc.name or str(exc)
-        print(f"fast-chat: missing required dependency: {missing}", file=sys.stderr)
+        print(f"fast-chat: missing required dependency: {exc}", file=sys.stderr)
         raise SystemExit(1) from None
     except (LaunchError, OSError, TimeoutError, ValueError, KeyError) as exc:
         print(f"fast-chat: {exc}", file=sys.stderr)
