@@ -21,12 +21,7 @@ def private_node(path, kind, *, home=False):
         raise ValueError("Unsafe gateway control path")
 
 
-def control_path(home):
-    private_node(home, "directory", home=True)
-    direct = home / "gateway.sock"
-    if os.path.lexists(direct):
-        private_node(direct, "socket")
-        return direct
+def _pointer_path(home):
     pointer = home / "gateway.sock.path"
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
     with os.fdopen(os.open(pointer, flags), "rb") as stream:
@@ -45,14 +40,29 @@ def control_path(home):
     return path
 
 
+def control_path(home):
+    private_node(home, "directory", home=True)
+    direct = home / "gateway.sock"
+    if os.path.lexists(direct):
+        node = direct.lstat()
+        if stat.S_ISSOCK(node.st_mode) and node.st_uid == os.getuid() and node.st_mode & 0o077:
+            return _pointer_path(home)
+        private_node(direct, "socket")
+        return direct
+    return _pointer_path(home)
+
+
 def verify_peer(peer):
     if hasattr(socket, "SO_PEERCRED"):
         uid = struct.unpack("3i", peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[1]
     else:
         # macOS/BSD expose getpeereid through libc rather than Python's socket API.
         libc = ctypes.CDLL(None, use_errno=True)
+        getpeereid = getattr(libc, "getpeereid", None)
+        if getpeereid is None:
+            raise OSError("Could not authenticate gateway control peer")
         uid_value, gid_value = ctypes.c_uint(), ctypes.c_uint()
-        if libc.getpeereid(peer.fileno(), ctypes.byref(uid_value), ctypes.byref(gid_value)) != 0:
+        if getpeereid(peer.fileno(), ctypes.byref(uid_value), ctypes.byref(gid_value)) != 0:
             raise OSError("Could not authenticate gateway control peer")
         uid = uid_value.value
     if uid != os.getuid():
@@ -76,9 +86,13 @@ def session_ticket(home, endpoint):
                 raise ValueError("Invalid gateway control response")
             data.extend(chunk)
     response = json.loads(data.split(b"\n", 1)[0])
+    if not isinstance(response, dict):
+        raise ValueError("Invalid gateway control response")
     if response.get("ok") is not True or response.get("protocol") != 1 or response.get("id") != 1:
         raise ValueError("Gateway refused the session ticket")
     grant = response.get("result", {})
+    if not isinstance(grant, dict):
+        raise ValueError("Invalid gateway control response")
     if any(grant.get(key) != endpoint[key] for key in ("profile_id", "instance_id", "runtime_protocol")):
         raise ValueError("Gateway identity changed during bootstrap; retry launch")
     ticket = grant.get("ticket")
@@ -90,18 +104,31 @@ def session_ticket(home, endpoint):
 def attach_legacy(executable):
     if os.name != "posix":
         raise ValueError("This Hermes version needs gateway attach support on Windows; update Hermes")
-    result = subprocess.run([executable, "gateway", "ensure", "--json"],
-                            capture_output=True, text=True, timeout=90, check=False)
+    try:
+        result = subprocess.run([executable, "gateway", "ensure", "--json"],
+                                capture_output=True, text=True, timeout=90, check=False)
+    except subprocess.TimeoutExpired as exc:
+        raise ValueError("Gateway ensure timed out; run `hermes gateway status` for details") from exc
     if result.returncode:
         raise ValueError("Gateway ensure failed; run `hermes gateway status` for details")
     receipt = json.loads(result.stdout)
+    if not isinstance(receipt, dict):
+        raise ValueError("Gateway ensure returned an invalid receipt")
     endpoint = receipt.get("endpoint") or {}
+    if not isinstance(endpoint, dict):
+        raise ValueError("Gateway ensure returned an invalid endpoint")
     if receipt.get("state") != "ready" or endpoint.get("runtime_protocol") != 1:
         raise ValueError("Gateway is not ready or uses an unsupported runtime protocol")
-    origin = urlsplit(endpoint["api_origin"])
+    api_origin = endpoint.get("api_origin")
+    if not isinstance(api_origin, str):
+        raise ValueError("Gateway ensure returned an invalid endpoint")
+    origin = urlsplit(api_origin)
     if origin.scheme != "http" or origin.hostname not in {"127.0.0.1", "::1", "localhost"}:
         raise ValueError("Legacy bootstrap requires a loopback gateway")
-    home = Path(endpoint.get("control_home") or endpoint["profile_id"])
+    home_source = endpoint.get("control_home") or endpoint["profile_id"]
+    if not isinstance(home_source, str):
+        raise ValueError("Gateway ensure returned an invalid endpoint")
+    home = Path(home_source)
     ticket = session_ticket(home, endpoint)
     protocol = "hermes-gateway-v1"
     return {"url": "ws://" + origin.netloc + "/api/ws", "protocol": protocol,

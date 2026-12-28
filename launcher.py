@@ -36,10 +36,13 @@ def setup_parser(parser):
 
 def bootstrap(executable):
     # attach's stdout contains a single-use credential: capture it, never echo it.
-    result = subprocess.run(
-        [executable, "gateway", "attach", "--start", "--json"],
-        capture_output=True, text=True, timeout=90, check=False,
-    )
+    try:
+        result = subprocess.run(
+            [executable, "gateway", "attach", "--start", "--json"],
+            capture_output=True, text=True, timeout=90, check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise LaunchError("Gateway attach timed out; run `hermes gateway status` for details.") from exc
     if result.returncode:
         if result.returncode == 2 and "'attach'" in result.stderr and "not a `hermes gateway` command" in result.stderr:
             if __package__:
@@ -67,15 +70,23 @@ async def rpc(ws, method, params):
     async with asyncio.timeout(60):
         while True:
             frame = json.loads(await ws.recv())
+            if not isinstance(frame, dict):
+                raise LaunchError(f"{method}: invalid_response")
             if frame.get("id") != request_id:
                 continue
             if "error" in frame:
+                error = frame["error"]
+                if not isinstance(error, dict):
+                    raise LaunchError(f"{method}: request_failed")
                 # Only print bounded reason codes, never arbitrary remote content or credentials.
-                reason = frame["error"].get("message", "request_failed")
+                reason = error.get("message", "request_failed")
                 if not isinstance(reason, str) or len(reason) > 80 or not reason.replace("_", "").isalnum():
                     reason = "request_failed"
                 raise LaunchError(f"{method}: {reason}")
-            return frame.get("result", {})
+            result = frame.get("result", {})
+            if not isinstance(result, dict):
+                raise LaunchError(f"{method}: invalid_response")
+            return result
 
 
 async def prepare_session(ws, args):
@@ -244,8 +255,8 @@ def launch(args):
         run_classic(args, session_id)
     except KeyboardInterrupt:
         raise SystemExit(130) from None
-    except ImportError:
-        print("fast-chat: requires websockets>=15,<16 in the Hermes environment.", file=sys.stderr)
+    except ImportError as exc:
+        print(f"fast-chat: missing required dependency: {exc}", file=sys.stderr)
         raise SystemExit(1) from None
     except (LaunchError, OSError, TimeoutError, ValueError, KeyError) as exc:
         print(f"fast-chat: {exc}", file=sys.stderr)

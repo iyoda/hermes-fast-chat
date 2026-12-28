@@ -1,7 +1,10 @@
 """Plugin launch contracts against a real local WebSocket transport; no inference."""
 import argparse
 import asyncio
+import hashlib
+import importlib
 import json
+import os
 import shutil
 import socket
 import subprocess
@@ -13,6 +16,8 @@ from types import SimpleNamespace
 import pytest
 from plugin_support import PLUGIN, launcher, parse_args
 from websockets.asyncio.server import serve
+
+legacy_bootstrap = importlib.import_module(f"{launcher.__package__}.legacy_bootstrap")
 
 
 @pytest.mark.parametrize("tui,tier,automatic", [(False, "fast", False), (True, "ultrafast", False),
@@ -242,3 +247,202 @@ def test_older_hermes_bootstraps_with_same_user_socket(tmp_path, monkeypatch, ca
         assert commands[-1] == ["hermes", "gateway", "ensure", "--json"]
         assert grant["protocols"][-1] == "hermes-gateway-ticket.secret-ticket"
         assert "secret-ticket" not in capsys.readouterr().out
+
+
+def _rpc_socket(payload):
+    class Socket:
+        async def send(self, raw):
+            self.request = json.loads(raw)
+
+        async def recv(self):
+            return json.dumps(payload(self.request["id"]))
+
+    return Socket()
+
+
+def test_launch_reports_bootstrap_timeout_without_traceback(tmp_path, monkeypatch, capsys):
+    args = parse_args(["--model", "example-model", "--cli", "--in", str(tmp_path)])
+
+    def timed_out(command, **kwargs):
+        raise subprocess.TimeoutExpired(command, 90)
+
+    monkeypatch.setattr(launcher.subprocess, "run", timed_out)
+    with pytest.raises(SystemExit) as exc:
+        launcher.launch(args)
+    assert exc.value.code == 1
+    err = capsys.readouterr().err
+    assert "timed out" in err
+    assert "Traceback" not in err
+
+
+@pytest.mark.platforms("posix")
+def test_attach_legacy_reports_timeout(monkeypatch):
+    def timed_out(command, **kwargs):
+        raise subprocess.TimeoutExpired(command, 90)
+
+    monkeypatch.setattr(legacy_bootstrap.subprocess, "run", timed_out)
+    with pytest.raises(ValueError, match="timed out"):
+        legacy_bootstrap.attach_legacy("hermes")
+
+
+def test_rpc_rejects_non_dict_error():
+    ws = _rpc_socket(lambda request_id: {"id": request_id, "error": "boom"})
+    with pytest.raises(launcher.LaunchError):
+        asyncio.run(launcher.rpc(ws, "example.method", {}))
+
+
+def test_rpc_rejects_non_dict_result():
+    ws = _rpc_socket(lambda request_id: {"id": request_id, "result": ["not", "a", "dict"]})
+    with pytest.raises(launcher.LaunchError):
+        asyncio.run(launcher.rpc(ws, "example.method", {}))
+
+
+def test_rpc_rejects_non_dict_frame():
+    ws = _rpc_socket(lambda request_id: "not-a-dict")
+    with pytest.raises(launcher.LaunchError):
+        asyncio.run(launcher.rpc(ws, "example.method", {}))
+
+
+def test_launch_names_missing_cli_import_not_websockets(tmp_path, monkeypatch, capsys):
+    async def create(args):
+        return "session-123"
+
+    # A real empty cli.py, so the import error matches production. A namespace
+    # mock has no __name__ and gives exc.name None, which masked this bug.
+    (tmp_path / "cli.py").write_text("", encoding="utf-8")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.delitem(sys.modules, "cli", raising=False)
+    monkeypatch.setattr(launcher, "create_session", create)
+    args = parse_args(["--model", "example-model", "--cli"])
+    with pytest.raises(SystemExit) as exc:
+        launcher.launch(args)
+    assert exc.value.code == 1
+    err = capsys.readouterr().err
+    assert "websockets" not in err
+    assert "HermesCLI" in err
+
+
+@pytest.mark.platforms("posix")
+def test_attach_legacy_rejects_non_dict_receipt(monkeypatch):
+    def run(command, **kwargs):
+        return subprocess.CompletedProcess(command, 0, "[]", "")
+
+    monkeypatch.setattr(legacy_bootstrap.subprocess, "run", run)
+    with pytest.raises(ValueError):
+        legacy_bootstrap.attach_legacy("hermes")
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.parametrize("field,value", [("api_origin", 123), ("control_home", 123)])
+def test_attach_legacy_rejects_non_string_endpoint_field(monkeypatch, field, value):
+    def run(command, **kwargs):
+        endpoint = {"profile_id": "/tmp/home", "instance_id": "owner-123", "runtime_protocol": 1,
+                    "api_origin": "http://127.0.0.1:12345", "control_home": "/tmp/home"}
+        endpoint[field] = value
+        return subprocess.CompletedProcess(command, 0, json.dumps({"state": "ready", "endpoint": endpoint}), "")
+
+    monkeypatch.setattr(legacy_bootstrap.subprocess, "run", run)
+    with pytest.raises(ValueError):
+        legacy_bootstrap.attach_legacy("hermes")
+
+
+def _setup_pointer(home):
+    digest = hashlib.sha256(os.path.normcase(str(home.resolve())).encode()).hexdigest()[:16]
+    target_dir = home / f"hermes-gw-{digest}"
+    target_dir.mkdir()
+    target_dir.chmod(0o700)
+    path = target_dir / "control.sock"
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    listener.bind(str(path))
+    path.chmod(0o600)
+    listener.listen(1)
+    listener.settimeout(5)
+    pointer = home / "gateway.sock.path"
+    pointer.write_text(str(path), encoding="utf-8")
+    pointer.chmod(0o600)
+    return listener
+
+
+def _pointer_owner(listener, home, ticket):
+    def owner():
+        with listener.accept()[0] as peer:
+            peer.settimeout(5)
+            with peer.makefile("rb") as stream:
+                request = json.loads(stream.readline(65536))
+            assert request["verb"] == "session-ticket"
+            assert request["params"]["profile_id"] == str(home)
+            peer.sendall(json.dumps({"ok": True, "protocol": 1, "id": 1, "result": {
+                "profile_id": str(home), "instance_id": "owner-123", "runtime_protocol": 1,
+                "ticket": ticket,
+            }}).encode() + b"\n")
+
+    return owner
+
+
+def _legacy_run(home, commands):
+    endpoint = {"profile_id": str(home), "instance_id": "owner-123", "runtime_protocol": 1,
+                "api_origin": "http://127.0.0.1:12345", "control_home": str(home)}
+
+    def run(command, **kwargs):
+        commands.append(command)
+        if "attach" in command:
+            return subprocess.CompletedProcess(command, 2, "", "hermes gateway: 'attach' is not a `hermes gateway` command.")
+        return subprocess.CompletedProcess(command, 0, json.dumps({"state": "ready", "endpoint": endpoint}))
+
+    return run
+
+
+@pytest.mark.platforms("posix")
+def test_legacy_pointer_socket_is_used_when_no_direct_socket(monkeypatch, capsys):
+    import tempfile
+
+    with tempfile.TemporaryDirectory(prefix="fc-", dir="/tmp") as directory:
+        home = Path(directory)
+        listener = _setup_pointer(home)
+        commands = []
+        monkeypatch.setattr(launcher.subprocess, "run", _legacy_run(home, commands))
+        try:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                served = pool.submit(_pointer_owner(listener, home, "pointer-ticket"))
+                grant = launcher.bootstrap("hermes")
+                served.result(timeout=5)
+        finally:
+            listener.close()
+        assert commands[-1] == ["hermes", "gateway", "ensure", "--json"]
+        assert grant["protocols"][-1] == "hermes-gateway-ticket.pointer-ticket"
+        assert "pointer-ticket" not in capsys.readouterr().out
+
+
+@pytest.mark.platforms("posix")
+def test_legacy_pointer_socket_is_used_when_direct_socket_is_world_accessible(monkeypatch):
+    import tempfile
+
+    with tempfile.TemporaryDirectory(prefix="fc-", dir="/tmp") as directory:
+        home = Path(directory)
+        listener = _setup_pointer(home)
+        direct = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        direct.bind(str(home / "gateway.sock"))
+        (home / "gateway.sock").chmod(0o777)
+        commands = []
+        monkeypatch.setattr(launcher.subprocess, "run", _legacy_run(home, commands))
+        try:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                served = pool.submit(_pointer_owner(listener, home, "fallback-ticket"))
+                grant = launcher.bootstrap("hermes")
+                served.result(timeout=5)
+        finally:
+            listener.close()
+            direct.close()
+        assert grant["protocols"][-1] == "hermes-gateway-ticket.fallback-ticket"
+
+
+@pytest.mark.platforms("posix")
+def test_control_path_rejects_pointer_with_wrong_parent_name(tmp_path):
+    home = tmp_path / "home"
+    home.mkdir()
+    home.chmod(0o700)
+    pointer = home / "gateway.sock.path"
+    pointer.write_text(str(tmp_path / "hermes-gw-0000000000000000" / "control.sock"), encoding="utf-8")
+    pointer.chmod(0o600)
+    with pytest.raises(ValueError):
+        legacy_bootstrap.control_path(home)
