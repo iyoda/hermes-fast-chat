@@ -303,12 +303,16 @@ def test_rpc_rejects_non_dict_frame():
         asyncio.run(launcher.rpc(ws, "example.method", {}))
 
 
-def test_launch_names_missing_cli_import_not_websockets(monkeypatch, capsys):
+def test_launch_names_missing_cli_import_not_websockets(tmp_path, monkeypatch, capsys):
     async def create(args):
         return "session-123"
 
+    # A real empty cli.py, so the import error matches production. A namespace
+    # mock has no __name__ and gives exc.name None, which masked this bug.
+    (tmp_path / "cli.py").write_text("", encoding="utf-8")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.delitem(sys.modules, "cli", raising=False)
     monkeypatch.setattr(launcher, "create_session", create)
-    monkeypatch.setitem(sys.modules, "cli", SimpleNamespace())
     args = parse_args(["--model", "example-model", "--cli"])
     with pytest.raises(SystemExit) as exc:
         launcher.launch(args)
@@ -322,6 +326,20 @@ def test_launch_names_missing_cli_import_not_websockets(monkeypatch, capsys):
 def test_attach_legacy_rejects_non_dict_receipt(monkeypatch):
     def run(command, **kwargs):
         return subprocess.CompletedProcess(command, 0, "[]", "")
+
+    monkeypatch.setattr(legacy_bootstrap.subprocess, "run", run)
+    with pytest.raises(ValueError):
+        legacy_bootstrap.attach_legacy("hermes")
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.parametrize("field,value", [("api_origin", 123), ("control_home", 123)])
+def test_attach_legacy_rejects_non_string_endpoint_field(monkeypatch, field, value):
+    def run(command, **kwargs):
+        endpoint = {"profile_id": "/tmp/home", "instance_id": "owner-123", "runtime_protocol": 1,
+                    "api_origin": "http://127.0.0.1:12345", "control_home": "/tmp/home"}
+        endpoint[field] = value
+        return subprocess.CompletedProcess(command, 0, json.dumps({"state": "ready", "endpoint": endpoint}), "")
 
     monkeypatch.setattr(legacy_bootstrap.subprocess, "run", run)
     with pytest.raises(ValueError):
